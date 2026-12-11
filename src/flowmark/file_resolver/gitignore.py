@@ -39,17 +39,22 @@ def load_gitignore(directory: Path) -> _PathSpec | None:
     return _read_ignore_file(gitignore)
 
 
-def load_tool_ignore(tool_name: str, start_dir: Path) -> _PathSpec | None:
+def load_tool_ignore(tool_name: str, start_dir: Path) -> tuple[Path, _PathSpec] | None:
     """
-    Walk up from `start_dir` looking for `.{tool_name}ignore` (e.g., `.flowmarkignore`).
-    Returns compiled `PathSpec` from first found, or `None`.
+    Load the nearest `.{tool_name}ignore` (e.g., `.flowmarkignore`) at or above
+    `start_dir`.
+
+    Returns `(base_dir, spec)`, where `base_dir` is the directory holding the
+    ignore file and therefore the base that its patterns are relative to (as in
+    git), or `None` if no ignore file exists or it has no active rules.
     """
     ignore_name = f".{tool_name}ignore"
     current = start_dir.resolve()
     while True:
         candidate = current / ignore_name
         if candidate.is_file():
-            return _read_ignore_file(candidate)
+            spec = _read_ignore_file(candidate)
+            return None if spec is None else (candidate.parent, spec)
         parent = current.parent
         if parent == current:
             break
