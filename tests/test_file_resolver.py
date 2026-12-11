@@ -256,6 +256,78 @@ def test_resolver_flowmarkignore(tmp_path: Path):
     assert result[0].name == "keep.md"
 
 
+def test_resolver_flowmarkignore_nested_path_pattern(tmp_path: Path):
+    """A nested path in .flowmarkignore excludes only that file during a walk (#81)."""
+    guide = tmp_path / "docs" / "guide"
+    guide.mkdir(parents=True)
+    (guide / "setup.md").write_text("# Nested")
+    (tmp_path / "docs" / "other.md").write_text("# Other")
+    (tmp_path / "setup.md").write_text("# Root")
+    (tmp_path / ".flowmarkignore").write_text("docs/guide/setup.md\n")
+
+    resolver = FileResolver(FileResolverConfig())
+    result = resolver.resolve([str(tmp_path)])
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in result) == [
+        "docs/other.md",
+        "setup.md",
+    ]
+
+
+def test_resolver_gitignore_nested_path_pattern(tmp_path: Path):
+    """A nested path in .gitignore excludes only that file during a walk (#81)."""
+    guide = tmp_path / "docs" / "guide"
+    guide.mkdir(parents=True)
+    (guide / "setup.md").write_text("# Nested")
+    (tmp_path / "docs" / "other.md").write_text("# Other")
+    (tmp_path / "setup.md").write_text("# Root")
+    (tmp_path / ".gitignore").write_text("**/guide/setup.md\n")
+
+    resolver = FileResolver(FileResolverConfig())
+    result = resolver.resolve([str(tmp_path)])
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in result) == [
+        "docs/other.md",
+        "setup.md",
+    ]
+
+
+def test_resolver_tool_ignore_is_relative_to_its_own_directory(tmp_path: Path):
+    """Patterns resolve against the ignore file's directory, even above the walk root."""
+    (tmp_path / ".flowmarkignore").write_text("sub/keep.md\n")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "keep.md").write_text("# Keep")
+    (sub / "other.md").write_text("# Other")
+
+    resolver = FileResolver(FileResolverConfig())
+    result = resolver.resolve([str(sub)])
+    assert [p.name for p in result] == ["other.md"]
+
+
+def test_resolver_extend_exclude_file_pattern_applies_to_walked_files(tmp_path: Path):
+    """File-level --extend-exclude patterns filter walked files, not just directories."""
+    (tmp_path / "keep.md").write_text("# Keep")
+    (tmp_path / "draft.md").write_text("# Draft")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "draft.md").write_text("# Nested draft")
+
+    resolver = FileResolver(FileResolverConfig(extend_exclude=["draft.md"]))
+    result = resolver.resolve([str(tmp_path)])
+    assert [p.name for p in result] == ["keep.md"]
+
+
+def test_resolver_exclude_nested_file_pattern_applies_to_walked_files(tmp_path: Path):
+    """A multi-component --exclude pattern filters only the matching walked file."""
+    api = tmp_path / "docs" / "api"
+    api.mkdir(parents=True)
+    (api / "spec.md").write_text("# Spec")
+    (tmp_path / "docs" / "guide.md").write_text("# Guide")
+
+    resolver = FileResolver(FileResolverConfig(exclude=["docs/api/*.md"]))
+    result = resolver.resolve([str(tmp_path)])
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in result) == ["docs/guide.md"]
+
+
 def test_resolver_nested_gitignore(tmp_path: Path):
     """Gitignore in subdirectory should apply to that subtree."""
     (tmp_path / "root.md").write_text("# Root")

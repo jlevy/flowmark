@@ -40,7 +40,7 @@ class FileResolver:
         self._include_spec: _PathSpec = pathspec.PathSpec.from_lines(
             "gitignore", config.effective_include
         )
-        self._tool_ignore_cache: dict[Path, _PathSpec | None] = {}
+        self._tool_ignore_cache: dict[Path, tuple[Path, _PathSpec] | None] = {}
         # Cache gitignore specs per directory to avoid re-reading from disk.
         self._gitignore_cache: dict[Path, _PathSpec | None] = {}
 
@@ -92,21 +92,31 @@ class FileResolver:
         if self._config.force_exclude:
             if self._spec_matches_path(self._exclude_spec, path):
                 return False
-            tool_ignore = self._get_tool_ignore(path.parent)
-            if tool_ignore is not None and self._spec_matches_path(tool_ignore, path):
+            tool_ignore_entry = self._get_tool_ignore(path.parent)
+            if tool_ignore_entry is not None and self._spec_matches_path(
+                tool_ignore_entry[1], path, base=tool_ignore_entry[0]
+            ):
                 return False
         if self._exceeds_max_size(path):
             return False
         return True
 
-    def _spec_matches_path(self, spec: _PathSpec, path: Path) -> bool:
+    def _spec_matches_path(self, spec: _PathSpec, path: Path, base: Path | None = None) -> bool:
         """
         Match an explicitly-named file against a gitignore-style spec, checking the
         basename, the path relative to cwd (so multi-component patterns like `docs/api/`
-        work), and each ancestor directory component (e.g. `node_modules/`).
+        work), the path relative to `base` when given (so patterns in a nested ignore file
+        resolve like git), and each ancestor directory component (e.g. `node_modules/`).
         """
         if spec.match_file(path.name):
             return True
+        if base is not None:
+            try:
+                rel_to_base = path.resolve().relative_to(base.resolve())
+                if spec.match_file(rel_to_base.as_posix()):
+                    return True
+            except ValueError:
+                pass
         try:
             rel = path.resolve().relative_to(Path.cwd().resolve())
             if spec.match_file(rel.as_posix()):
@@ -118,12 +128,27 @@ class FileResolver:
                 return True
         return False
 
+    @staticmethod
+    def _matches_ignore(
+        spec: _PathSpec, base: Path, resolved_path: Path, *, is_dir: bool = False
+    ) -> bool:
+        """
+        Match a resolved path against an ignore spec relative to the directory that
+        holds the ignore file, matching git's behavior for nested patterns.
+        """
+        try:
+            rel = resolved_path.relative_to(base)
+        except ValueError:
+            return False
+        value = rel.as_posix()
+        return spec.match_file(value + "/" if is_dir else value)
+
     def _walk_directory(self, root: Path) -> Iterable[Path]:
         """
         Walk a directory tree using `os.walk()`, pruning excluded directories
         in-place for performance.
         """
-        tool_ignore = self._get_tool_ignore(root)
+        tool_ignore_entry = self._get_tool_ignore(root)
 
         for dirpath, dirnames, filenames in os.walk(root):
             current = Path(dirpath)
@@ -133,11 +158,11 @@ class FileResolver:
             dirnames[:] = [
                 d
                 for d in dirnames
-                if not self._is_dir_excluded(d, rel_to_root / d, current, tool_ignore, root)
+                if not self._is_dir_excluded(d, rel_to_root / d, current, tool_ignore_entry, root)
             ]
 
             # Collect gitignore specs for this directory (including ancestors)
-            gitignore_specs: list[_PathSpec] = []
+            gitignore_specs: list[tuple[Path, _PathSpec]] = []
             if self._config.respect_gitignore:
                 gitignore_specs = self._get_gitignore_chain(current, root)
 
@@ -148,9 +173,21 @@ class FileResolver:
                     continue
                 if self._exceeds_max_size(filepath):
                     continue
-                if any(spec.match_file(filename) for spec in gitignore_specs):
+                resolved_file = filepath.resolve()
+                # Exclude patterns are gitignore-style: match the basename and the
+                # path relative to the walk root, not the basename alone.
+                if self._spec_matches_path(self._exclude_spec, filepath) or (
+                    self._exclude_spec.match_file((rel_to_root / filename).as_posix())
+                ):
                     continue
-                if tool_ignore and tool_ignore.match_file(filename):
+                if any(
+                    self._matches_ignore(spec, base, resolved_file)
+                    for base, spec in gitignore_specs
+                ):
+                    continue
+                if tool_ignore_entry is not None and self._matches_ignore(
+                    tool_ignore_entry[1], tool_ignore_entry[0], resolved_file
+                ):
                     continue
                 yield filepath
 
@@ -159,7 +196,7 @@ class FileResolver:
         dirname: str,
         rel_path: Path,
         current_dir: Path,
-        tool_ignore: _PathSpec | None,
+        tool_ignore_entry: tuple[Path, _PathSpec] | None,
         walk_root: Path | None = None,
     ) -> bool:
         """Check if a directory should be pruned during traversal."""
@@ -171,15 +208,16 @@ class FileResolver:
         if self._exclude_spec.match_file(rel_with_slash):
             return True
 
+        directory = (current_dir / dirname).resolve()
         if self._config.respect_gitignore:
             root = walk_root if walk_root is not None else current_dir
-            for spec in self._get_gitignore_chain(current_dir, root):
-                if spec.match_file(dir_with_slash):
+            for base, spec in self._get_gitignore_chain(current_dir, root):
+                if self._matches_ignore(spec, base, directory, is_dir=True):
                     return True
 
-        if tool_ignore and tool_ignore.match_file(dir_with_slash):
-            return True
-        if tool_ignore and tool_ignore.match_file(rel_with_slash):
+        if tool_ignore_entry is not None and self._matches_ignore(
+            tool_ignore_entry[1], tool_ignore_entry[0], directory, is_dir=True
+        ):
             return True
 
         return False
@@ -216,9 +254,11 @@ class FileResolver:
             self._gitignore_cache[directory] = load_gitignore(directory)
         return self._gitignore_cache[directory]
 
-    def _get_gitignore_chain(self, directory: Path, walk_root: Path) -> list[_PathSpec]:
+    def _get_gitignore_chain(
+        self, directory: Path, walk_root: Path
+    ) -> list[tuple[Path, _PathSpec]]:
         """Collect all gitignore specs from walk_root down to directory (inclusive)."""
-        specs: list[_PathSpec] = []
+        specs: list[tuple[Path, _PathSpec]] = []
         resolved_root = walk_root.resolve()
         resolved_dir = directory.resolve()
         # Walk from root down to current directory
@@ -226,7 +266,7 @@ class FileResolver:
         while True:
             spec = self._get_gitignore(current)
             if spec is not None:
-                specs.append(spec)
+                specs.append((current, spec))
             if current == resolved_dir:
                 break
             try:
@@ -236,7 +276,7 @@ class FileResolver:
             current = current / next_part
         return specs
 
-    def _get_tool_ignore(self, start_dir: Path) -> _PathSpec | None:
+    def _get_tool_ignore(self, start_dir: Path) -> tuple[Path, _PathSpec] | None:
         """Lazily load tool-specific ignore file, cached per resolved start directory."""
         resolved = start_dir.resolve()
         if resolved not in self._tool_ignore_cache:
