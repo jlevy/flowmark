@@ -137,7 +137,7 @@ def reformat_file(
         return would_change
 
     if inplace:
-        backup_suffix = ".orig" if not nobackup else ""
+        backup_suffix = ".orig" if not nobackup else None
         with atomic_output_file(
             path, backup_suffix=backup_suffix, make_parents=make_parents
         ) as tmp_path:
