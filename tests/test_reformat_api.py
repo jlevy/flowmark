@@ -71,3 +71,41 @@ def test_one_direct_file_can_use_atomic_output_but_multiple_files_cannot(
 
     with pytest.raises(ValueError, match="Cannot specify output file"):
         reformat_files([str(first), str(second)], str(output), width=14)
+
+
+def test_inplace_nobackup_passes_none_backup_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from strif import atomic_output_file as real_atomic_output_file
+
+    seen_suffixes: list[str | None] = []
+
+    def tracking_atomic_output_file(
+        dest_path: Path | str,
+        *,
+        backup_suffix: str | None = None,
+        make_parents: bool = False,
+    ) -> object:
+        seen_suffixes.append(backup_suffix)
+        return real_atomic_output_file(
+            dest_path, backup_suffix=backup_suffix, make_parents=make_parents
+        )
+
+    monkeypatch.setattr(
+        "flowmark.reformat_api.atomic_output_file",
+        tracking_atomic_output_file,
+    )
+
+    no_backup_file = tmp_path / "nobackup.md"
+    no_backup_file.write_text("Hello   world.\n")
+    assert reformat_file(no_backup_file, None, inplace=True, nobackup=True)
+    assert no_backup_file.read_text() == "Hello world.\n"
+    assert not (tmp_path / "nobackup.md.orig").exists()
+    assert seen_suffixes[-1] is None
+
+    with_backup_file = tmp_path / "withbackup.md"
+    with_backup_file.write_text("Hello   world.\n")
+    assert reformat_file(with_backup_file, None, inplace=True, nobackup=False)
+    assert with_backup_file.read_text() == "Hello world.\n"
+    assert (tmp_path / "withbackup.md.orig").read_text() == "Hello   world.\n"
+    assert seen_suffixes[-1] == ".orig"
